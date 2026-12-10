@@ -113,6 +113,18 @@ class GatewayService : Service() {
     // ── Network change detection ────────────────────────
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** The Network our SIP socket is currently bound to.
+     *
+     *  The UDP socket is bound to a specific [Network] (UdpSipTransport →
+     *  network.bindSocket).  When that network's netId changes — a router
+     *  reboot where the DHCP reservation hands back the SAME local IP, or a
+     *  plain Wi-Fi re-association — the bound socket points at a dead network:
+     *  every send fails ENETUNREACH while the device still pings fine, and in
+     *  registrar mode `registered` is permanently true so neither the IP check
+     *  nor the registration check below ever notices.  Tracking the bound
+     *  network makes that handover visible and forces a rebind. */
+    private var currentNetwork: Network? = null
+
     /** Last transport we logged, so the constant capability churn does not
      *  fill the log with identical lines. */
     private var lastTransport = ""
@@ -233,9 +245,23 @@ class GatewayService : Service() {
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
         val notRegistered = sipClient?.registered != true
-        if (ipChanged || notRegistered) {
-            if (ipChanged) broadcastLog("NET: IP changed $currentLocalIp → $newIp, reconnecting")
-            else broadcastLog("NET: registration lost, reconnecting")
+        // A new default network with the SAME IP still strands the bound SIP
+        // socket on the old netId (router reboot + DHCP reservation, Wi-Fi
+        // re-association): every send fails ENETUNREACH though ping works, and
+        // in registrar mode `registered` stays true forever so nothing else
+        // here would ever notice.  Network.equals() compares netId, so a real
+        // handover is visible even when neither the address nor the (always-on)
+        // registration has changed.  Guarded on non-null so a momentary gap
+        // between onLost and onAvailable does not reconnect toward no network.
+        val newNetwork = (getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager).activeNetwork
+        val networkChanged = newNetwork != null && newNetwork != currentNetwork
+        if (ipChanged || notRegistered || networkChanged) {
+            when {
+                ipChanged -> broadcastLog("NET: IP changed $currentLocalIp → $newIp, reconnecting")
+                networkChanged -> broadcastLog("NET: default network changed (same IP $newIp) — rebinding socket")
+                else -> broadcastLog("NET: registration lost, reconnecting")
+            }
             reconnect()
         }
     }
@@ -1243,6 +1269,9 @@ class GatewayService : Service() {
 
         val activeNetwork = (getSystemService(Context.CONNECTIVITY_SERVICE)
             as ConnectivityManager).activeNetwork
+        // Remember which network the socket is about to be bound to, so a later
+        // netId change (same IP) is detected and triggers a rebind.
+        currentNetwork = activeNetwork
         val localIp = getLocalIp()
         currentLocalIp = localIp
         broadcastLog("Local IP: $localIp")
